@@ -149,10 +149,35 @@ public final class RemoteActivity extends Activity implements HidService.Listene
             case HidService.OCUPADO:
                 info("Bluetooth ocupado", "Otra app (otro control remoto, teclado o mouse Bluetooth) está usando el modo control del teléfono. Ciérrala y vuelve a abrir MotoMoto.");
                 break;
+            case HidService.CONECTANDO:
+                if (s.stuck()) { repairHelp(); break; }
+                HidService.setUiVisible(true);
+                break;
             default:
                 HidService.setUiVisible(true); // reintenta ya
                 Toast.makeText(this, "Buscando a " + HidService.savedTvName(this) + "…", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /** La TV no acepta: hay que vincularla de nuevo, esta vez como control (con MotoMoto abierto). */
+    private void repairHelp() {
+        String tv = HidService.savedTvName(this);
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(tv + " no acepta el control")
+                .setMessage("La TV y el teléfono están vinculados, pero la TV no sabe que el teléfono ahora es un control. "
+                        + "Hay que vincularlos de nuevo, con MotoMoto abierto:\n\n"
+                        + "1. En el teléfono: Ajustes › Bluetooth › " + tv + " › Desvincular (u Olvidar).\n"
+                        + "2. En la TV: en su lista de Bluetooth, borra este teléfono si aparece.\n"
+                        + "3. Vuelve aquí y toca \"Que la TV me encuentre\" (abajo).\n"
+                        + "4. En la TV busca accesorios Bluetooth (Google TV: Ajustes › Control remoto y accesorios › Vincular accesorio) "
+                        + "y elige este teléfono. Acepta el código en los dos.\n\n"
+                        + "Cuando la TV se conecte, MotoMoto la recuerda y luego se conecta sola.")
+                .setPositiveButton("Abrir Bluetooth", (d, w) -> {
+                    try { startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)); } catch (Exception ignored) { }
+                })
+                .setNeutralButton("Que la TV me encuentre", (d, w) -> TvPicker.makeVisible(this))
+                .setNegativeButton("Cerrar", null)
+                .show();
     }
 
     private void info(String title, String msg) {
@@ -164,9 +189,10 @@ public final class RemoteActivity extends Activity implements HidService.Listene
     private HidService ready() {
         HidService s = HidService.get();
         if (s != null && s.connected()) return s;
+        if (!avisoSinTv && s != null && s.stuck()) { avisoSinTv = true; repairHelp(); return null; }
         if (!avisoSinTv) {
             avisoSinTv = true;
-            Toast.makeText(this, "No hay TV conectada", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Todavía no hay TV conectada", Toast.LENGTH_SHORT).show();
         }
         return null;
     }
@@ -300,7 +326,13 @@ public final class RemoteActivity extends Activity implements HidService.Listene
     /** ⏻ · ☰ Menú · ⌂ Inicio · 🔇 */
     private View rowTop() {
         LinearLayout r = new LinearLayout(this);
-        r.addView(Ui.key(this, "⏻", "Apagar", 0xFF4A2326, false, mDown(Keys.POWER), mUp(Keys.POWER)), weight(1, 4));
+        TextView power = Ui.key(this, "Apagar", null, 0xFF4A2326, false, mDown(Keys.POWER), mUp(Keys.POWER));
+        power.setTextSize(11);
+        power.setTextColor(Ui.TEXTO_SUAVE);
+        power.setCompoundDrawablesWithIntrinsicBounds(null, getDrawable(R.drawable.ic_power), null, null);
+        power.setCompoundDrawablePadding(Ui.dp(this, 2));
+        power.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 6));
+        r.addView(power, weight(1, 4));
         r.addView(Ui.key(this, "☰", "Menú", Ui.BOTON, false, mDown(Keys.MENU), mUp(Keys.MENU)), weight(1, 4));
         r.addView(Ui.key(this, "⌂", "Inicio", Ui.BOTON, false, mDown(Keys.INICIO), mUp(Keys.INICIO)), weight(1, 4));
         r.addView(Ui.key(this, "🔇", "Silencio", Ui.BOTON, false, mDown(Keys.SILENCIO), mUp(Keys.SILENCIO)), weight(1, 4));

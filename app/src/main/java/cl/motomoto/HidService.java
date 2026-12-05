@@ -63,6 +63,7 @@ public final class HidService extends Service {
     private BluetoothDevice host;      // la TV conectada ahora
     private boolean registered, closing, receivers;
     private int state = PREPARANDO, attempts;
+    private boolean refused; // la última vez Android ni siquiera intentó conectar
     private long lostAt;
     private BluetoothDevice pendingBond;
 
@@ -95,13 +96,16 @@ public final class HidService extends Service {
 
     int state() { return state; }
 
+    /** Varios intentos sin respuesta: casi siempre la TV no tiene al teléfono vinculado como control. */
+    boolean stuck() { return state == CONECTANDO && (attempts >= 2 || refused); }
+
     boolean connected() { return host != null && state == CONECTADO; }
 
     /** Texto de una línea para el encabezado. */
     String stateText() {
         switch (state) {
             case CONECTADO: return "Conectado a " + nameOf(host);
-            case CONECTANDO: return attempts > 2 ? "Buscando a " + savedTvName(this) + "… ¿está encendida?" : "Conectando a " + savedTvName(this) + "…";
+            case CONECTANDO: return stuck() ? savedTvName(this) + " no acepta la conexión · toca aquí" : "Conectando a " + savedTvName(this) + "…";
             case SIN_TV: return "Sin TV elegida · toca aquí para vincular";
             case BT_APAGADO: return "Bluetooth apagado · toca para encenderlo";
             case NO_SOPORTA: return "Este teléfono no puede funcionar como control Bluetooth";
@@ -213,6 +217,7 @@ public final class HidService extends Service {
             if (st == BluetoothProfile.STATE_CONNECTED) {
                 host = device;
                 attempts = 0;
+                refused = false;
                 main.removeCallbacks(retry);
                 // la TV que se conecta queda guardada: la próxima vez se busca a ella
                 prefs(HidService.this).edit().putString("tv", device.getAddress()).putString("tvName", nameOf(device)).apply();
@@ -255,7 +260,7 @@ public final class HidService extends Service {
                 pendingBond = d;
                 d.createBond(); // Android muestra el código de vinculación; al terminar se conecta (btReceiver)
             } else {
-                hid.connect(d);
+                refused = !hid.connect(d);
             }
         } catch (Exception ignored) { }
         scheduleRetry();

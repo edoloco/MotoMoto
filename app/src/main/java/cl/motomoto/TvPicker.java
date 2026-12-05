@@ -106,21 +106,7 @@ final class TvPicker {
             } catch (Exception e) { Toast.makeText(a, "No se pudo buscar", Toast.LENGTH_SHORT).show(); }
         });
 
-        visible.setOnClickListener(v -> {
-            try {
-                a.startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
-                        .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180));
-            } catch (Exception ignored) { }
-            new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
-                    .setTitle("Agregar desde la TV")
-                    .setMessage("Acepta que el teléfono quede visible. Luego, en la TV, abre:\n\n"
-                            + "• Google TV / Android TV: Ajustes › Control remoto y accesorios › Vincular accesorio\n"
-                            + "• Samsung: Ajustes › Conexión › Lista de dispositivos Bluetooth\n"
-                            + "• LG: Ajustes › Dispositivos › Bluetooth\n\n"
-                            + "Elige el nombre de este teléfono. Cuando la TV se conecte, MotoMoto la recuerda.")
-                    .setPositiveButton("Entendido", null)
-                    .show();
-        });
+        visible.setOnClickListener(v -> makeVisible(a));
 
         ScrollView sv = new ScrollView(a);
         sv.addView(box);
@@ -134,6 +120,23 @@ final class TvPicker {
             try { a.unregisterReceiver(found); } catch (Exception ignored) { }
         });
         dlg[0].show();
+    }
+
+    /** Deja el teléfono visible 3 min y explica dónde agregarlo en la TV. */
+    static void makeVisible(Activity a) {
+        try {
+            a.startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                    .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 180));
+        } catch (Exception ignored) { }
+        new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Agregar desde la TV")
+                .setMessage("Acepta que el teléfono quede visible y deja MotoMoto abierto. Luego, en la TV, abre:\n\n"
+                        + "• Google TV / Android TV: Ajustes › Control remoto y accesorios › Vincular accesorio\n"
+                        + "• Samsung: Ajustes › Conexión › Lista de dispositivos Bluetooth\n"
+                        + "• LG: Ajustes › Dispositivos › Bluetooth\n\n"
+                        + "Elige el nombre de este teléfono. Cuando la TV se conecte, MotoMoto la recuerda.")
+                .setPositiveButton("Entendido", null)
+                .show();
     }
 
     private static boolean looksLikeTv(BluetoothDevice d) {

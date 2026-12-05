@@ -31,6 +31,7 @@ Android 9+) con tres informes: teclado, control multimedia y mouse. Guarda la TV
 - `RemoteActivity` — la pantalla: encabezado (estado, toca = acción según estado; ⋮ menú), fila ⏻ ☰ ⌂ 🔇,
   zona central con 4 modos (Cruz `DPadView`, Mouse `TouchpadView`, Texto, 123), Atrás ⏯ ⏹, volumen,
   multimedia, canal. Botones: apretar = tecla abajo, soltar = arriba (mantener = la TV repite).
+  Si la TV no acepta (`stuck()`: 2+ intentos o `connect` devolvió false), tocar el estado o un botón abre `repairHelp`: desvincular en los dos y vincular desde la TV con MotoMoto abierto (la TV debe ver el registro HID del teléfono). ⏻ es el vector `ic_power` (el carácter no existe en todas las fuentes).
   Texto: manda solo la diferencia (borra y escribe lo cambiado); Enter limpia el campo.
 - `TvPicker` — "Elegir mi TV": vinculados (primero los de clase audio/video), búsqueda, y hacer visible el
   teléfono con instrucciones por marca.
