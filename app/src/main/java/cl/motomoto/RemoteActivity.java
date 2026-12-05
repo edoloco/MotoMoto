@@ -126,10 +126,15 @@ public final class RemoteActivity extends Activity implements HidService.Listene
         int st = s != null ? s.state() : -1;
         status.setText(s != null ? s.stateText() : (hasPermissions() ? "Desconectado · toca para conectar" : "Falta el permiso Bluetooth"));
         int color = st == HidService.CONECTADO ? Ui.VERDE
-                : st == HidService.CONECTANDO || st == HidService.PREPARANDO ? Ui.AMARILLO : Ui.ROJO;
+                : st == HidService.CONECTANDO || st == HidService.PREPARANDO || st == HidService.VISIBLE
+                || st == HidService.ENLAZANDO ? Ui.AMARILLO : Ui.ROJO;
         dot.setTextColor(color);
         if (st == HidService.CONECTADO) avisoSinTv = false;
         // primera vez sin TV: abrir la lista
+        if (st == HidService.VISIBLE && !pickerShown) {
+            pickerShown = true;
+            status.post(() -> { if (!isFinishing()) pairHelp(); });
+        }
         if (st == HidService.SIN_TV && !pickerShown && HidService.savedTv(this) == null) {
             pickerShown = true;
             status.post(() -> { if (!isFinishing()) TvPicker.show(this); });
@@ -150,6 +155,7 @@ public final class RemoteActivity extends Activity implements HidService.Listene
                 info("Bluetooth ocupado", "Otra app (otro control remoto, teclado o mouse Bluetooth) está usando el modo control del teléfono. Ciérrala y vuelve a abrir MotoMoto.");
                 break;
             case HidService.CORTA: cutHelp(); break;
+            case HidService.VISIBLE: pairHelp(); break;
             case HidService.CONECTANDO:
                 if (s.stuck()) { repairHelp(); break; }
                 HidService.setUiVisible(true);
@@ -158,6 +164,22 @@ public final class RemoteActivity extends Activity implements HidService.Listene
                 HidService.setUiVisible(true); // reintenta ya
                 Toast.makeText(this, "Buscando a " + HidService.savedTvName(this) + "…", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /** Modo Bluetooth LE: la TV busca al teléfono como si fuera un control. */
+    private void pairHelp() {
+        String nombre;
+        try { nombre = adapter() != null ? adapter().getName() : "este teléfono"; } catch (SecurityException e) { nombre = "este teléfono"; }
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Vincular con la TV")
+                .setMessage("MotoMoto se está anunciando como control remoto. Déjala abierta y en la TV (Android TV):\n\n"
+                        + "1. Ajustes › Control remoto y accesorios › Vincular accesorio.\n"
+                        + "2. Espera a que aparezca \"" + nombre + "\" (o un equipo sin nombre) y elígelo.\n"
+                        + "3. Acepta la vinculación en la TV y en el teléfono.\n\n"
+                        + "Si antes vinculaste la TV y el teléfono, primero desvincúlalos en los dos.\n"
+                        + "Cuando el punto de arriba se ponga verde, la TV queda guardada y luego se conecta sola.")
+                .setPositiveButton("Entendido", null)
+                .show();
     }
 
     /** La TV acepta y corta al instante: que la conexión la haga la TV (con MotoMoto abierto). */
@@ -201,11 +223,23 @@ public final class RemoteActivity extends Activity implements HidService.Listene
                 .show();
     }
 
+    /** Cambia entre Bluetooth LE y clásico y reinicia la conexión. */
+    private void switchMode() {
+        boolean toBle = !HidService.bleMode(this);
+        HidService.prefs(this).edit().putString("modo", toBle ? "ble" : "clasico").apply();
+        HidService s = HidService.get();
+        if (s != null) s.shutdown();
+        Toast.makeText(this, toBle ? "Modo Bluetooth LE" : "Modo Bluetooth clásico", Toast.LENGTH_SHORT).show();
+        pickerShown = false;
+        status.postDelayed(() -> { if (!isFinishing()) startService(); }, 900);
+    }
+
     /** Lo que pasó con la conexión, para copiarlo y mandarlo. */
     private void diagnostics() {
         HidService s = HidService.get();
         String head = "Estado: " + (s != null ? s.stateText() : "servicio apagado") + "\nTV guardada: "
-                + HidService.savedTvName(this) + " (" + HidService.savedTv(this) + ")\nVersión: " + Updater.clean(Updater.installed(this)) + "\n";
+                + HidService.savedTvName(this) + " (" + HidService.savedTv(this) + ")\nVersión: " + Updater.clean(Updater.installed(this))
+                + " · modo " + (HidService.bleMode(this) ? "Bluetooth LE" : "clásico") + "\n";
         String txt = head + HidService.logText();
         TextView t = Ui.text(this, txt, 12, Ui.TEXTO, false);
         t.setTextIsSelectable(true);
@@ -333,6 +367,7 @@ public final class RemoteActivity extends Activity implements HidService.Listene
         pm.getMenu().add(0, 3, 0, "Velocidad del puntero");
         pm.getMenu().add(0, 4, 0, "Ayuda");
         pm.getMenu().add(0, 7, 0, "Diagnóstico de la conexión");
+        pm.getMenu().add(0, 8, 0, HidService.bleMode(this) ? "Usar Bluetooth clásico (otras TV)" : "Usar Bluetooth LE (Android TV)");
         pm.getMenu().add(0, 5, 0, "Buscar actualización (" + Updater.clean(Updater.installed(this)) + ")");
         pm.getMenu().add(0, 6, 0, "Desconectar y cerrar");
         pm.getMenu().findItem(2).setVisible(HidService.savedTv(this) != null);
@@ -346,6 +381,7 @@ public final class RemoteActivity extends Activity implements HidService.Listene
                 case 5: Updater.check(this); break;
                 case 6: if (s != null) s.shutdown(); finishAndRemoveTask(); break;
                 case 7: diagnostics(); break;
+                case 8: switchMode(); break;
                 default: break;
             }
             return true;

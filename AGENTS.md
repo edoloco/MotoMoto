@@ -17,7 +17,22 @@ Android 9+) con tres informes: teclado, control multimedia y mouse. Guarda la TV
 4. La llave `app/debug.keystore` es fija (la misma de ChronOS y DUAL Motion) para que cada versión se instale encima.
 5. Textos para el usuario en español de Chile, cortos. Comentarios del código en español.
 
+## Dos modos de conexión (⋮ › Usar Bluetooth clásico / LE; pref `modo`)
+
+- **Bluetooth LE (por defecto, `BleHid`)**: HID sobre GATT (HOGP), como los controles de Android TV. Servidor GATT
+  con Información (PnP ID), Batería y HID (info, mapa de informes = `Keys.DESCRIPTOR`, punto de control, modo de
+  protocolo, 3 características Report con CCCD y Report Reference). Lo HID pide cifrado: al leerlo la TV vincula.
+  Se anuncia con el UUID 0x1812 (nombre en la respuesta de búsqueda). La TV lo agrega en *Vincular accesorio*.
+  Las teclas son notificaciones, de a una (`onNotificationSent`). Al desconectarse vuelve a anunciarse y pide
+  `server.connect(tv, true)` para que la TV vinculada se reconecte sola. Estados `VISIBLE` (esperando que la TV
+  lo vincule) y `ENLAZANDO` (conectada, falta que active avisos); `CONECTADO` al activar avisos (`onReady`).
+- **Clásico (`BluetoothHidDevice`)**: lo de abajo. Con Android TV (Aiwa) + Xiaomi Android 16 la TV conectaba y
+  cortaba al instante: Android TV solo acepta HID clásico de equipos que ella misma conectó, y su "Vincular
+  accesorio" no muestra teléfonos. Queda para otras TV (Samsung/LG).
+
 ## Mapa del código (`app/src/main/java/cl/motomoto/`)
+
+- `BleHid` — el modo Bluetooth LE (ver arriba). `HidService.send` lo llama en el hilo principal.
 
 - `HidService` — servicio en primer plano (tipo `connectedDevice`). `getProfileProxy(HID_DEVICE)` →
   `registerApp` con el descriptor de `Keys` → al quedar registrado conecta a la TV guardada (prefs `tv`,

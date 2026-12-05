@@ -40,7 +40,9 @@ public final class HidService extends Service {
 
     // ---------------------------------------------------------------- estados
     static final int PREPARANDO = 0, SIN_TV = 1, CONECTANDO = 2, CONECTADO = 3, BT_APAGADO = 4, NO_SOPORTA = 5, OCUPADO = 6,
-            CORTA = 7; // la TV acepta y corta al instante: se espera a que ella se conecte
+            CORTA = 7, // la TV acepta y corta al instante: se espera a que ella se conecte
+            VISIBLE = 8,  // BLE: anunciándose, esperando que la TV lo vincule
+            ENLAZANDO = 9; // BLE: la TV se conectó y está terminando de vincular
 
     interface Listener { void onState(); }
 
@@ -71,7 +73,13 @@ public final class HidService extends Service {
     private static final long PASIVO_MS = 120_000L;
     private long lostAt;
     private BluetoothDevice pendingBond;
-    private boolean allowBond; // solo se vincula desde el teléfono si el usuario eligió la TV en la lista
+    private boolean allowBond;
+    private BleHid ble; // modo Bluetooth LE (el de los controles de Android TV)
+
+    /** Modo de conexión: "ble" (por defecto) o "clasico". */
+    static boolean bleMode(Context c) { return !"clasico".equals(prefs(c).getString("modo", "ble")); }
+
+    boolean usingBle() { return ble != null; } // solo se vincula desde el teléfono si el usuario eligió la TV en la lista
 
     // ---------------------------------------------------------------- registro de diagnóstico
     private static final java.util.ArrayDeque<String> LOG = new java.util.ArrayDeque<>();
@@ -120,7 +128,7 @@ public final class HidService extends Service {
         uiVisible = v;
         if (!v) hiddenAt = SystemClock.elapsedRealtime();
         HidService s = me;
-        if (v && s != null && s.host == null && s.registered) { s.attempts = 0; s.connectSaved(); }
+        if (v && s != null && s.host == null && (s.registered || s.ble != null)) { s.attempts = 0; s.connectSaved(); }
     }
 
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences("motomoto", MODE_PRIVATE); }
@@ -135,7 +143,7 @@ public final class HidService extends Service {
     int state() { return state; }
 
     /** Varios intentos sin respuesta: casi siempre la TV no tiene al teléfono vinculado como control. */
-    boolean stuck() { return state == CORTA || (state == CONECTANDO && (attempts >= 2 || refused)); }
+    boolean stuck() { return ble == null && (state == CORTA || (state == CONECTANDO && (attempts >= 2 || refused))); }
 
     /** Volver a intentar desde el teléfono (sale de la espera). */
     void retryNow() {
@@ -152,9 +160,12 @@ public final class HidService extends Service {
     String stateText() {
         switch (state) {
             case CONECTADO: return "Conectado a " + nameOf(host);
-            case CONECTANDO: return stuck() ? savedTvName(this) + " no acepta la conexión · toca aquí" : "Conectando a " + savedTvName(this) + "…";
+            case CONECTANDO: if (ble != null) return "Esperando a " + savedTvName(this) + "… (¿está encendida?)";
+                return stuck() ? savedTvName(this) + " no acepta la conexión · toca aquí" : "Conectando a " + savedTvName(this) + "…";
             case SIN_TV: return "Sin TV elegida · toca aquí para vincular";
             case CORTA: return savedTvName(this) + " corta la conexión · toca aquí";
+            case VISIBLE: return "Listo · en la TV: Vincular accesorio (toca aquí)";
+            case ENLAZANDO: return nameOf(host) + " conectada · terminando de vincular…";
             case BT_APAGADO: return "Bluetooth apagado · toca para encenderlo";
             case NO_SOPORTA: return "Este teléfono no puede funcionar como control Bluetooth";
             case OCUPADO: return "Otra app está usando el modo teclado Bluetooth";
@@ -186,7 +197,7 @@ public final class HidService extends Service {
             return START_NOT_STICKY;
         }
         goForeground();
-        if (host == null && registered) { attempts = 0; connectSaved(); }
+        if (host == null && (registered || ble != null)) { attempts = 0; connectSaved(); }
         return START_NOT_STICKY;
     }
 
@@ -219,6 +230,21 @@ public final class HidService extends Service {
         if (adapter == null) { setState(NO_SOPORTA); return; }
         if (!adapter.isEnabled()) { setState(BT_APAGADO); return; }
         setState(PREPARANDO);
+        if (bleMode(this)) {
+            BleHid b = new BleHid(this, bleEvents);
+            if (b.supported()) {
+                log("Modo Bluetooth LE (como los controles de Android TV)");
+                ble = b;
+                ble.start();
+                BluetoothDevice tv = savedDevice();
+                boolean known = tv != null && tv.getBondState() == BluetoothDevice.BOND_BONDED;
+                setState(known ? CONECTANDO : VISIBLE);
+                if (known) ble.connectBack(tv);
+                scheduleRetry();
+                return;
+            }
+            log("Este teléfono no puede anunciarse por Bluetooth LE: uso el modo clásico");
+        }
         boolean ok;
         try {
             ok = adapter.getProfileProxy(this, profileListener, BluetoothProfile.HID_DEVICE);
@@ -331,8 +357,56 @@ public final class HidService extends Service {
         }
     };
 
+    private BluetoothDevice savedDevice() {
+        String a = savedTv(this);
+        if (a == null || adapter == null) return null;
+        try { return adapter.getRemoteDevice(a); } catch (Exception e) { return null; }
+    }
+
+    private final BleHid.Events bleEvents = new BleHid.Events() {
+        @Override public void onConnected(BluetoothDevice d) {
+            if (closing) return;
+            host = d;
+            connectedAt = SystemClock.elapsedRealtime();
+            main.removeCallbacks(retry);
+            setState(ENLAZANDO);
+        }
+
+        @Override public void onReady(BluetoothDevice d) {
+            if (closing) return;
+            host = d;
+            attempts = 0;
+            main.removeCallbacks(retry);
+            prefs(HidService.this).edit().putString("tv", d.getAddress()).putString("tvName", nameOf(d)).apply();
+            setState(CONECTADO);
+        }
+
+        @Override public void onDisconnected(BluetoothDevice d) {
+            if (closing) return;
+            host = null;
+            lostAt = SystemClock.elapsedRealtime();
+            BluetoothDevice tv = savedDevice();
+            setState(tv != null && tv.getBondState() == BluetoothDevice.BOND_BONDED ? CONECTANDO : VISIBLE);
+            scheduleRetry();
+        }
+
+        @Override public void onAdvertising(boolean on, String error) {
+            if (!on && host == null) log("BLE: sin anuncio (" + error + ")");
+        }
+    };
+
     /** Conecta a la TV guardada (si no hay, queda esperando que se elija una o que la TV se conecte). */
     void connectSaved() {
+        if (ble != null) {
+            if (host != null || closing) return;
+            ble.startAdvertising();
+            BluetoothDevice tv = savedDevice();
+            boolean known = tv != null && tv.getBondState() == BluetoothDevice.BOND_BONDED;
+            if (known) ble.connectBack(tv);
+            setState(known ? CONECTANDO : VISIBLE);
+            scheduleRetry();
+            return;
+        }
         if (hid == null || !registered || host != null || closing) return;
         if (SystemClock.elapsedRealtime() < passiveUntil) { setState(CORTA); return; }
         String addr = savedTv(this);
@@ -364,7 +438,7 @@ public final class HidService extends Service {
     private void scheduleRetry() {
         main.removeCallbacks(retry);
         if (closing) return;
-        if (host == null && savedTv(this) != null) setState(CONECTANDO);
+        if (host == null && savedTv(this) != null && state != CORTA && ble == null) setState(CONECTANDO);
         long wait = Math.min(4000L * (attempts + 1), 30_000L);
         main.postDelayed(retry, wait);
     }
@@ -376,7 +450,7 @@ public final class HidService extends Service {
             // sin pantalla y sin TV por un buen rato: no gastar batería
             if (!uiVisible && SystemClock.elapsedRealtime() - Math.max(lostAt, hiddenAt) > APAGAR_SIN_TV_MS) { shutdown(); return; }
             attempts++;
-            if (registered) connectSaved(); else scheduleRetry();
+            if (registered || ble != null) connectSaved(); else scheduleRetry();
         }
     };
 
@@ -396,6 +470,7 @@ public final class HidService extends Service {
     void forget() {
         prefs(this).edit().remove("tv").remove("tvName").apply();
         main.removeCallbacks(retry);
+        if (ble != null) { setState(VISIBLE); return; }
         if (host != null && hid != null) { try { hid.disconnect(host); } catch (Exception ignored) { } }
         host = null;
         setState(registered ? SIN_TV : state);
@@ -403,6 +478,7 @@ public final class HidService extends Service {
 
     private void releaseHid() {
         main.removeCallbacks(retry);
+        if (ble != null) { ble.stop(); ble = null; }
         BluetoothHidDevice h = hid;
         hid = null;
         if (h != null) {
@@ -450,6 +526,7 @@ public final class HidService extends Service {
     // ---------------------------------------------------------------- enviar a la TV
     private void send(int id, byte[] data) {
         hidH.post(() -> {
+            if (ble != null) { main.post(() -> { BleHid b = ble; if (b != null) b.send(id, data); }); return; }
             BluetoothHidDevice h = hid;
             BluetoothDevice d = host;
             if (h == null || d == null) return;
