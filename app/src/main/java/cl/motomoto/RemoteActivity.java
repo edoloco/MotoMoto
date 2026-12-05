@@ -149,6 +149,7 @@ public final class RemoteActivity extends Activity implements HidService.Listene
             case HidService.OCUPADO:
                 info("Bluetooth ocupado", "Otra app (otro control remoto, teclado o mouse Bluetooth) está usando el modo control del teléfono. Ciérrala y vuelve a abrir MotoMoto.");
                 break;
+            case HidService.CORTA: cutHelp(); break;
             case HidService.CONECTANDO:
                 if (s.stuck()) { repairHelp(); break; }
                 HidService.setUiVisible(true);
@@ -157,6 +158,26 @@ public final class RemoteActivity extends Activity implements HidService.Listene
                 HidService.setUiVisible(true); // reintenta ya
                 Toast.makeText(this, "Buscando a " + HidService.savedTvName(this) + "…", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /** La TV acepta y corta al instante: que la conexión la haga la TV (con MotoMoto abierto). */
+    private void cutHelp() {
+        String tv = HidService.savedTvName(this);
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(tv + " corta la conexión")
+                .setMessage("La TV recibe al teléfono, pero lo suelta al instante cuando es el teléfono el que llama. "
+                        + "Hagamos que llame la TV. Deja MotoMoto abierto en el teléfono y en la TV (Android TV):\n\n"
+                        + "1. Ajustes › Control remoto y accesorios (o Remotos y accesorios).\n"
+                        + "2. Si este teléfono aparece en la lista, tócalo y elige Conectar.\n"
+                        + "3. Si no aparece, toca \"Que la TV me encuentre\" aquí abajo y en la TV elige Vincular accesorio; espera a que salga el teléfono y tócalo.\n\n"
+                        + "Si queda conectada, el punto de arriba se pone verde. Después, ⋮ › Diagnóstico › Copiar y mándamelo igual.")
+                .setPositiveButton("Que la TV me encuentre", (d, w) -> TvPicker.makeVisible(this))
+                .setNeutralButton("Probar desde el teléfono", (d, w) -> {
+                    HidService s = HidService.get();
+                    if (s != null) s.retryNow();
+                })
+                .setNegativeButton("Cerrar", null)
+                .show();
     }
 
     /** La TV no acepta: hay que vincularla de nuevo, esta vez como control (con MotoMoto abierto). */
@@ -212,7 +233,11 @@ public final class RemoteActivity extends Activity implements HidService.Listene
     private HidService ready() {
         HidService s = HidService.get();
         if (s != null && s.connected()) return s;
-        if (!avisoSinTv && s != null && s.stuck()) { avisoSinTv = true; repairHelp(); return null; }
+        if (!avisoSinTv && s != null && s.stuck()) {
+            avisoSinTv = true;
+            if (s.state() == HidService.CORTA) cutHelp(); else repairHelp();
+            return null;
+        }
         if (!avisoSinTv) {
             avisoSinTv = true;
             Toast.makeText(this, "Todavía no hay TV conectada", Toast.LENGTH_SHORT).show();

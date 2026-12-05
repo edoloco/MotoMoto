@@ -39,7 +39,8 @@ import java.util.concurrent.Executor;
 public final class HidService extends Service {
 
     // ---------------------------------------------------------------- estados
-    static final int PREPARANDO = 0, SIN_TV = 1, CONECTANDO = 2, CONECTADO = 3, BT_APAGADO = 4, NO_SOPORTA = 5, OCUPADO = 6;
+    static final int PREPARANDO = 0, SIN_TV = 1, CONECTANDO = 2, CONECTADO = 3, BT_APAGADO = 4, NO_SOPORTA = 5, OCUPADO = 6,
+            CORTA = 7; // la TV acepta y corta al instante: se espera a que ella se conecte
 
     interface Listener { void onState(); }
 
@@ -64,6 +65,10 @@ public final class HidService extends Service {
     private boolean registered, closing, receivers;
     private int state = PREPARANDO, attempts;
     private boolean refused; // la última vez Android ni siquiera intentó conectar
+    private long connectedAt; // cuándo se conectó (para ver si la TV corta al instante)
+    private int flaps;        // conexiones cortadas al instante seguidas
+    private long passiveUntil; // hasta entonces el teléfono no llama: espera que la TV se conecte
+    private static final long PASIVO_MS = 120_000L;
     private long lostAt;
     private BluetoothDevice pendingBond;
 
@@ -129,7 +134,16 @@ public final class HidService extends Service {
     int state() { return state; }
 
     /** Varios intentos sin respuesta: casi siempre la TV no tiene al teléfono vinculado como control. */
-    boolean stuck() { return state == CONECTANDO && (attempts >= 2 || refused); }
+    boolean stuck() { return state == CORTA || (state == CONECTANDO && (attempts >= 2 || refused)); }
+
+    /** Volver a intentar desde el teléfono (sale de la espera). */
+    void retryNow() {
+        flaps = 0;
+        passiveUntil = 0;
+        attempts = 0;
+        log("Reintento pedido a mano");
+        connectSaved();
+    }
 
     boolean connected() { return host != null && state == CONECTADO; }
 
@@ -139,6 +153,7 @@ public final class HidService extends Service {
             case CONECTADO: return "Conectado a " + nameOf(host);
             case CONECTANDO: return stuck() ? savedTvName(this) + " no acepta la conexión · toca aquí" : "Conectando a " + savedTvName(this) + "…";
             case SIN_TV: return "Sin TV elegida · toca aquí para vincular";
+            case CORTA: return savedTvName(this) + " corta la conexión · toca aquí";
             case BT_APAGADO: return "Bluetooth apagado · toca para encenderlo";
             case NO_SOPORTA: return "Este teléfono no puede funcionar como control Bluetooth";
             case OCUPADO: return "Otra app está usando el modo teclado Bluetooth";
@@ -256,7 +271,7 @@ public final class HidService extends Service {
             log("HID " + nameOf(device) + ": " + stName(st));
             if (st == BluetoothProfile.STATE_CONNECTED) {
                 host = device;
-                attempts = 0;
+                connectedAt = SystemClock.elapsedRealtime();
                 refused = false;
                 main.removeCallbacks(retry);
                 // la TV que se conecta queda guardada: la próxima vez se busca a ella
@@ -266,13 +281,28 @@ public final class HidService extends Service {
                 if (host == null) setState(CONECTANDO);
             } else if (st == BluetoothProfile.STATE_DISCONNECTED) {
                 if (host != null && !device.equals(host)) return; // otro equipo que no es la TV
-                if (host != null) lostAt = SystemClock.elapsedRealtime();
+                long now = SystemClock.elapsedRealtime();
+                if (host != null) {
+                    lostAt = now;
+                    if (now - connectedAt < 3000) flaps++; else { flaps = 0; attempts = 0; }
+                }
                 host = null;
+                if (flaps >= 3) {
+                    // la TV no acepta que el teléfono la llame: dejar de insistir y esperar que ella se conecte
+                    passiveUntil = now + PASIVO_MS;
+                    flaps = 0;
+                    log("La TV corta al instante. Dejo de llamar 2 min: conecta el teléfono desde la TV");
+                    main.removeCallbacks(retry);
+                    setState(CORTA);
+                    main.postDelayed(retry, PASIVO_MS);
+                    return;
+                }
                 scheduleRetry();
             }
         }
 
         @Override public void onGetReport(BluetoothDevice device, byte type, byte id, int bufferSize) {
+            log("TV pide informe " + id + " tipo " + type);
             if (hid == null) return;
             int len = id == Keys.ID_TECLADO ? 8 : id == Keys.ID_MEDIA ? 2 : id == Keys.ID_MOUSE ? 4 : -1;
             try {
@@ -281,7 +311,20 @@ public final class HidService extends Service {
             } catch (Exception ignored) { }
         }
 
+        @Override public void onSetProtocol(BluetoothDevice device, byte protocol) {
+            log("TV pide protocolo " + (protocol == 0 ? "arranque (boot)" : "informes"));
+        }
+
+        @Override public void onVirtualCableUnplug(BluetoothDevice device) {
+            log("La TV DESENCHUFÓ el cable virtual (quitó el vínculo HID)");
+        }
+
+        @Override public void onInterruptData(BluetoothDevice device, byte id, byte[] data) {
+            log("TV manda datos al informe " + id);
+        }
+
         @Override public void onSetReport(BluetoothDevice device, byte type, byte id, byte[] data) {
+            log("TV fija informe " + id + " (" + (data != null ? data.length : 0) + " bytes)");
             if (hid == null) return;
             try { hid.reportError(device, BluetoothHidDevice.ERROR_RSP_SUCCESS); } catch (Exception ignored) { }
         }
@@ -290,6 +333,7 @@ public final class HidService extends Service {
     /** Conecta a la TV guardada (si no hay, queda esperando que se elija una o que la TV se conecte). */
     void connectSaved() {
         if (hid == null || !registered || host != null || closing) return;
+        if (SystemClock.elapsedRealtime() < passiveUntil) { setState(CORTA); return; }
         String addr = savedTv(this);
         if (addr == null) { setState(SIN_TV); return; }
         BluetoothDevice d;
@@ -324,6 +368,7 @@ public final class HidService extends Service {
     private final Runnable retry = new Runnable() {
         @Override public void run() {
             if (closing || host != null) return;
+            if (SystemClock.elapsedRealtime() < passiveUntil) return;
             // sin pantalla y sin TV por un buen rato: no gastar batería
             if (!uiVisible && SystemClock.elapsedRealtime() - Math.max(lostAt, hiddenAt) > APAGAR_SIN_TV_MS) { shutdown(); return; }
             attempts++;
