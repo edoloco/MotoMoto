@@ -180,6 +180,29 @@ public final class RemoteActivity extends Activity implements HidService.Listene
                 .show();
     }
 
+    /** Lo que pasó con la conexión, para copiarlo y mandarlo. */
+    private void diagnostics() {
+        HidService s = HidService.get();
+        String head = "Estado: " + (s != null ? s.stateText() : "servicio apagado") + "\nTV guardada: "
+                + HidService.savedTvName(this) + " (" + HidService.savedTv(this) + ")\nVersión: " + Updater.clean(Updater.installed(this)) + "\n";
+        String txt = head + HidService.logText();
+        TextView t = Ui.text(this, txt, 12, Ui.TEXTO, false);
+        t.setTextIsSelectable(true);
+        t.setTypeface(android.graphics.Typeface.MONOSPACE);
+        int p = Ui.dp(this, 16);
+        t.setPadding(p, p, p, p);
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(t);
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert).setTitle("Diagnóstico")
+                .setView(sv)
+                .setPositiveButton("Copiar", (d, w) -> {
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("MotoMoto", txt));
+                    Toast.makeText(this, "Copiado", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Cerrar", null).show();
+    }
+
     private void info(String title, String msg) {
         new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert).setTitle(title).setMessage(msg)
                 .setPositiveButton("Cerrar", null).show();
@@ -284,6 +307,7 @@ public final class RemoteActivity extends Activity implements HidService.Listene
         pm.getMenu().add(0, 2, 0, "Olvidar " + HidService.savedTvName(this));
         pm.getMenu().add(0, 3, 0, "Velocidad del puntero");
         pm.getMenu().add(0, 4, 0, "Ayuda");
+        pm.getMenu().add(0, 7, 0, "Diagnóstico de la conexión");
         pm.getMenu().add(0, 5, 0, "Buscar actualización (" + Updater.clean(Updater.installed(this)) + ")");
         pm.getMenu().add(0, 6, 0, "Desconectar y cerrar");
         pm.getMenu().findItem(2).setVisible(HidService.savedTv(this) != null);
@@ -296,6 +320,7 @@ public final class RemoteActivity extends Activity implements HidService.Listene
                 case 4: info("Cómo funciona", HELP); break;
                 case 5: Updater.check(this); break;
                 case 6: if (s != null) s.shutdown(); finishAndRemoveTask(); break;
+                case 7: diagnostics(); break;
                 default: break;
             }
             return true;

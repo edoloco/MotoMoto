@@ -67,6 +67,38 @@ public final class HidService extends Service {
     private long lostAt;
     private BluetoothDevice pendingBond;
 
+    // ---------------------------------------------------------------- registro de diagnóstico
+    private static final java.util.ArrayDeque<String> LOG = new java.util.ArrayDeque<>();
+
+    /** Anota un paso de la conexión (se ve en ⋮ › Diagnóstico). */
+    static synchronized void log(String msg) {
+        String t = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date());
+        LOG.addLast(t + "  " + msg);
+        while (LOG.size() > 200) LOG.removeFirst();
+    }
+
+    static synchronized String logText() {
+        StringBuilder b = new StringBuilder();
+        b.append("Teléfono: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                .append(" · Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n\n");
+        for (String l : LOG) b.append(l).append('\n');
+        return b.toString();
+    }
+
+    private static String bondName(int b) {
+        return b == BluetoothDevice.BOND_BONDED ? "vinculada" : b == BluetoothDevice.BOND_BONDING ? "vinculando" : "sin vincular";
+    }
+
+    private static String stName(int st) {
+        switch (st) {
+            case BluetoothProfile.STATE_CONNECTED: return "CONECTADO";
+            case BluetoothProfile.STATE_CONNECTING: return "conectando";
+            case BluetoothProfile.STATE_DISCONNECTING: return "desconectando";
+            case BluetoothProfile.STATE_DISCONNECTED: return "desconectado";
+            default: return "estado " + st;
+        }
+    }
+
     // ---------------------------------------------------------------- acceso desde la pantalla
     static void start(Context c) {
         Intent i = new Intent(c, HidService.class);
@@ -125,6 +157,8 @@ public final class HidService extends Service {
         IntentFilter f = new IntentFilter();
         f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         f.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        f.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
+        f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
         registerReceiver(btReceiver, f);
         receivers = true;
         init();
@@ -172,7 +206,8 @@ public final class HidService extends Service {
         boolean ok;
         try {
             ok = adapter.getProfileProxy(this, profileListener, BluetoothProfile.HID_DEVICE);
-        } catch (Exception e) { ok = false; }
+        } catch (Exception e) { ok = false; log("getProfileProxy falló: " + e); }
+        log("Pedir perfil HID: " + (ok ? "ok" : "NO DISPONIBLE"));
         if (!ok) setState(NO_SOPORTA);
     }
 
@@ -181,6 +216,7 @@ public final class HidService extends Service {
             if (profile != BluetoothProfile.HID_DEVICE) return;
             if (closing) { try { adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, proxy); } catch (Exception ignored) { } return; }
             hid = (BluetoothHidDevice) proxy;
+            log("Perfil HID listo");
             register();
         }
 
@@ -189,6 +225,7 @@ public final class HidService extends Service {
             hid = null;
             registered = false;
             host = null;
+            log("Perfil HID perdido");
             if (!closing) setState(adapter != null && adapter.isEnabled() ? PREPARANDO : BT_APAGADO);
         }
     };
@@ -199,13 +236,15 @@ public final class HidService extends Service {
                 "MotoMoto", "Control remoto MotoMoto", "edoloco", BluetoothHidDevice.SUBCLASS1_COMBO, Keys.DESCRIPTOR);
         Executor ex = main::post;
         boolean ok;
-        try { ok = hid.registerApp(sdp, null, null, ex, callback); } catch (Exception e) { ok = false; }
+        try { ok = hid.registerApp(sdp, null, null, ex, callback); } catch (Exception e) { ok = false; log("registerApp falló: " + e); }
+        log("Registrar como control: " + (ok ? "pedido" : "RECHAZADO"));
         if (!ok) setState(OCUPADO);
     }
 
     private final BluetoothHidDevice.Callback callback = new BluetoothHidDevice.Callback() {
         @Override public void onAppStatusChanged(BluetoothDevice plugged, boolean reg) {
             registered = reg;
+            log("Registro: " + (reg ? "activo" : "INACTIVO") + (plugged != null ? " · equipo " + nameOf(plugged) : ""));
             if (closing) return;
             if (!reg) { host = null; setState(OCUPADO); return; }
             attempts = 0;
@@ -214,6 +253,7 @@ public final class HidService extends Service {
 
         @Override public void onConnectionStateChanged(BluetoothDevice device, int st) {
             if (closing || device == null) return;
+            log("HID " + nameOf(device) + ": " + stName(st));
             if (st == BluetoothProfile.STATE_CONNECTED) {
                 host = device;
                 attempts = 0;
@@ -256,11 +296,17 @@ public final class HidService extends Service {
         try { d = adapter.getRemoteDevice(addr); } catch (Exception e) { setState(SIN_TV); return; }
         setState(CONECTANDO);
         try {
-            if (d.getBondState() == BluetoothDevice.BOND_NONE) {
-                pendingBond = d;
-                d.createBond(); // Android muestra el código de vinculación; al terminar se conecta (btReceiver)
-            } else {
+            int bond = d.getBondState();
+            if (bond == BluetoothDevice.BOND_NONE) {
+                // sin vínculo: se pide una sola vez (no a cada reintento, para no pisar la vinculación desde la TV)
+                if (!d.equals(pendingBond)) {
+                    pendingBond = d;
+                    boolean b = d.createBond(); // Android muestra el código; al terminar se conecta (btReceiver)
+                    log("Vincular con " + nameOf(d) + ": " + (b ? "pedido" : "no se pudo"));
+                } else log(nameOf(d) + " sigue sin vincular (vincúlala desde la TV o desde aquí)");
+            } else if (bond == BluetoothDevice.BOND_BONDED) {
                 refused = !hid.connect(d);
+                log("Conectar a " + nameOf(d) + " (" + bondName(bond) + "): " + (refused ? "Android lo RECHAZÓ" : "pedido"));
             }
         } catch (Exception ignored) { }
         scheduleRetry();
@@ -322,14 +368,26 @@ public final class HidService extends Service {
             String a = i.getAction();
             if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(a)) {
                 int st = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
-                if (st == BluetoothAdapter.STATE_ON) { if (hid == null && !closing) init(); }
+                if (st == BluetoothAdapter.STATE_ON) { log("Bluetooth encendido"); if (hid == null && !closing) init(); }
                 else if (st == BluetoothAdapter.STATE_TURNING_OFF || st == BluetoothAdapter.STATE_OFF) {
                     releaseHid();
                     if (!closing) setState(BT_APAGADO);
                 }
+            } else if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(a) || BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(a)) {
+                BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                log("Enlace Bluetooth con " + nameOf(d) + ": " + (BluetoothDevice.ACTION_ACL_CONNECTED.equals(a) ? "abierto" : "cerrado"));
             } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(a)) {
                 BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
                 int st = i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1);
+                log("Vínculo con " + nameOf(d) + ": " + bondName(st));
+                if (st == BluetoothDevice.BOND_BONDED && d != null && d.getAddress().equals(savedTv(HidService.this))
+                        && hid != null && host == null) {
+                    // recién vinculada (desde la TV o desde aquí): intentar ya
+                    pendingBond = null;
+                    attempts = 0;
+                    main.postDelayed(HidService.this::connectSaved, 1500);
+                    return;
+                }
                 if (d != null && d.equals(pendingBond) && st == BluetoothDevice.BOND_BONDED) {
                     pendingBond = null;
                     if (hid != null && host == null) { try { hid.connect(d); } catch (Exception ignored) { } }
