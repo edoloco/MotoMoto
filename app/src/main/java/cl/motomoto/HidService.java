@@ -71,6 +71,7 @@ public final class HidService extends Service {
     private static final long PASIVO_MS = 120_000L;
     private long lostAt;
     private BluetoothDevice pendingBond;
+    private boolean allowBond; // solo se vincula desde el teléfono si el usuario eligió la TV en la lista
 
     // ---------------------------------------------------------------- registro de diagnóstico
     private static final java.util.ArrayDeque<String> LOG = new java.util.ArrayDeque<>();
@@ -342,8 +343,11 @@ public final class HidService extends Service {
         try {
             int bond = d.getBondState();
             if (bond == BluetoothDevice.BOND_NONE) {
-                // sin vínculo: se pide una sola vez (no a cada reintento, para no pisar la vinculación desde la TV)
-                if (!d.equals(pendingBond)) {
+                // sin vínculo: solo se pide si el usuario eligió la TV en la lista. Si no, se espera a que la TV
+                // vincule al teléfono (así la TV lo registra como control; si vincula el teléfono, la TV lo ve como un equipo cualquiera)
+                if (!allowBond) log(nameOf(d) + " sin vincular: esperando que la TV vincule el teléfono (Vincular accesorio)");
+                else if (!d.equals(pendingBond)) {
+                    allowBond = false;
                     pendingBond = d;
                     boolean b = d.createBond(); // Android muestra el código; al terminar se conecta (btReceiver)
                     log("Vincular con " + nameOf(d) + ": " + (b ? "pedido" : "no se pudo"));
@@ -380,6 +384,8 @@ public final class HidService extends Service {
     void pick(BluetoothDevice d) {
         if (d == null) return;
         prefs(this).edit().putString("tv", d.getAddress()).putString("tvName", nameOf(d)).apply();
+        allowBond = true;
+        pendingBond = null;
         if (host != null && !host.equals(d) && hid != null) { try { hid.disconnect(host); } catch (Exception ignored) { } host = null; }
         attempts = 0;
         if (host == null) connectSaved();
