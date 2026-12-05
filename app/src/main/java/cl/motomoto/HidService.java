@@ -1,0 +1,456 @@
+package cl.motomoto;
+
+import android.annotation.SuppressLint;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothHidDevice;
+import android.bluetooth.BluetoothHidDeviceAppSdpSettings;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.graphics.drawable.Icon;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.SystemClock;
+
+import java.util.concurrent.Executor;
+
+/**
+ * El corazón de MotoMoto: un servicio en primer plano que registra el teléfono como teclado/control/mouse
+ * Bluetooth (BluetoothHidDevice, Android 9+), recuerda la TV elegida y se vuelve a conectar sola a ella:
+ * al abrir la app, al encender el Bluetooth y cada vez que la conexión se corta.
+ *
+ * Todo el estado vive en el hilo principal; los informes a la TV salen en orden por un hilo propio ("hid").
+ */
+@SuppressLint("MissingPermission") // la pantalla pide los permisos antes de arrancar el servicio
+public final class HidService extends Service {
+
+    // ---------------------------------------------------------------- estados
+    static final int PREPARANDO = 0, SIN_TV = 1, CONECTANDO = 2, CONECTADO = 3, BT_APAGADO = 4, NO_SOPORTA = 5, OCUPADO = 6;
+
+    interface Listener { void onState(); }
+
+    private static HidService me;
+    private static Listener listener;
+    private static boolean uiVisible;
+    private static long hiddenAt;
+
+    static final String ACTION_STOP = "cl.motomoto.STOP";
+    private static final String CANAL = "conexion";
+    private static final int NOTI = 1;
+    /** Sin la pantalla abierta y sin TV, el servicio se apaga solo después de esto. */
+    private static final long APAGAR_SIN_TV_MS = 5 * 60_000L;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private HandlerThread hilo;
+    private Handler hidH;
+
+    private BluetoothAdapter adapter;
+    private BluetoothHidDevice hid;
+    private BluetoothDevice host;      // la TV conectada ahora
+    private boolean registered, closing, receivers;
+    private int state = PREPARANDO, attempts;
+    private long lostAt;
+    private BluetoothDevice pendingBond;
+
+    // ---------------------------------------------------------------- acceso desde la pantalla
+    static void start(Context c) {
+        Intent i = new Intent(c, HidService.class);
+        if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
+    }
+
+    static HidService get() { return me; }
+
+    static void setListener(Listener l) { listener = l; }
+
+    /** La pantalla está a la vista: si estaba esperando, se reintenta conectar de inmediato. */
+    static void setUiVisible(boolean v) {
+        uiVisible = v;
+        if (!v) hiddenAt = SystemClock.elapsedRealtime();
+        HidService s = me;
+        if (v && s != null && s.host == null && s.registered) { s.attempts = 0; s.connectSaved(); }
+    }
+
+    static SharedPreferences prefs(Context c) { return c.getSharedPreferences("motomoto", MODE_PRIVATE); }
+
+    static String savedTv(Context c) { return prefs(c).getString("tv", null); }
+
+    static String savedTvName(Context c) {
+        String n = prefs(c).getString("tvName", null);
+        return n != null && !n.isEmpty() ? n : "la TV";
+    }
+
+    int state() { return state; }
+
+    boolean connected() { return host != null && state == CONECTADO; }
+
+    /** Texto de una línea para el encabezado. */
+    String stateText() {
+        switch (state) {
+            case CONECTADO: return "Conectado a " + nameOf(host);
+            case CONECTANDO: return attempts > 2 ? "Buscando a " + savedTvName(this) + "… ¿está encendida?" : "Conectando a " + savedTvName(this) + "…";
+            case SIN_TV: return "Sin TV elegida · toca aquí para vincular";
+            case BT_APAGADO: return "Bluetooth apagado · toca para encenderlo";
+            case NO_SOPORTA: return "Este teléfono no puede funcionar como control Bluetooth";
+            case OCUPADO: return "Otra app está usando el modo teclado Bluetooth";
+            default: return "Preparando…";
+        }
+    }
+
+    // ---------------------------------------------------------------- ciclo de vida
+    @Override public void onCreate() {
+        super.onCreate();
+        me = this;
+        hilo = new HandlerThread("hid");
+        hilo.start();
+        hidH = new Handler(hilo.getLooper());
+        goForeground();
+        IntentFilter f = new IntentFilter();
+        f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        f.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        registerReceiver(btReceiver, f);
+        receivers = true;
+        init();
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            shutdown();
+            return START_NOT_STICKY;
+        }
+        goForeground();
+        if (host == null && registered) { attempts = 0; connectSaved(); }
+        return START_NOT_STICKY;
+    }
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override public void onDestroy() {
+        closing = true;
+        main.removeCallbacksAndMessages(null);
+        if (receivers) { try { unregisterReceiver(btReceiver); } catch (Exception ignored) { } receivers = false; }
+        releaseHid();
+        if (hilo != null) hilo.quitSafely();
+        if (me == this) me = null;
+        notifyUi();
+        super.onDestroy();
+    }
+
+    /** "Desconectar" (pantalla o notificación): suelta la TV y apaga el servicio. */
+    void shutdown() {
+        closing = true;
+        releaseHid();
+        stopForeground(true);
+        stopSelf();
+        notifyUi();
+    }
+
+    // ---------------------------------------------------------------- Bluetooth
+    private void init() {
+        BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+        adapter = bm != null ? bm.getAdapter() : null;
+        if (adapter == null) { setState(NO_SOPORTA); return; }
+        if (!adapter.isEnabled()) { setState(BT_APAGADO); return; }
+        setState(PREPARANDO);
+        boolean ok;
+        try {
+            ok = adapter.getProfileProxy(this, profileListener, BluetoothProfile.HID_DEVICE);
+        } catch (Exception e) { ok = false; }
+        if (!ok) setState(NO_SOPORTA);
+    }
+
+    private final BluetoothProfile.ServiceListener profileListener = new BluetoothProfile.ServiceListener() {
+        @Override public void onServiceConnected(int profile, BluetoothProfile proxy) {
+            if (profile != BluetoothProfile.HID_DEVICE) return;
+            if (closing) { try { adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, proxy); } catch (Exception ignored) { } return; }
+            hid = (BluetoothHidDevice) proxy;
+            register();
+        }
+
+        @Override public void onServiceDisconnected(int profile) {
+            if (profile != BluetoothProfile.HID_DEVICE) return;
+            hid = null;
+            registered = false;
+            host = null;
+            if (!closing) setState(adapter != null && adapter.isEnabled() ? PREPARANDO : BT_APAGADO);
+        }
+    };
+
+    private void register() {
+        if (hid == null) return;
+        BluetoothHidDeviceAppSdpSettings sdp = new BluetoothHidDeviceAppSdpSettings(
+                "MotoMoto", "Control remoto MotoMoto", "edoloco", BluetoothHidDevice.SUBCLASS1_COMBO, Keys.DESCRIPTOR);
+        Executor ex = main::post;
+        boolean ok;
+        try { ok = hid.registerApp(sdp, null, null, ex, callback); } catch (Exception e) { ok = false; }
+        if (!ok) setState(OCUPADO);
+    }
+
+    private final BluetoothHidDevice.Callback callback = new BluetoothHidDevice.Callback() {
+        @Override public void onAppStatusChanged(BluetoothDevice plugged, boolean reg) {
+            registered = reg;
+            if (closing) return;
+            if (!reg) { host = null; setState(OCUPADO); return; }
+            attempts = 0;
+            connectSaved();
+        }
+
+        @Override public void onConnectionStateChanged(BluetoothDevice device, int st) {
+            if (closing || device == null) return;
+            if (st == BluetoothProfile.STATE_CONNECTED) {
+                host = device;
+                attempts = 0;
+                main.removeCallbacks(retry);
+                // la TV que se conecta queda guardada: la próxima vez se busca a ella
+                prefs(HidService.this).edit().putString("tv", device.getAddress()).putString("tvName", nameOf(device)).apply();
+                setState(CONECTADO);
+            } else if (st == BluetoothProfile.STATE_CONNECTING) {
+                if (host == null) setState(CONECTANDO);
+            } else if (st == BluetoothProfile.STATE_DISCONNECTED) {
+                if (host != null && !device.equals(host)) return; // otro equipo que no es la TV
+                if (host != null) lostAt = SystemClock.elapsedRealtime();
+                host = null;
+                scheduleRetry();
+            }
+        }
+
+        @Override public void onGetReport(BluetoothDevice device, byte type, byte id, int bufferSize) {
+            if (hid == null) return;
+            int len = id == Keys.ID_TECLADO ? 8 : id == Keys.ID_MEDIA ? 2 : id == Keys.ID_MOUSE ? 4 : -1;
+            try {
+                if (len < 0) hid.reportError(device, BluetoothHidDevice.ERROR_RSP_INVALID_RPT_ID);
+                else hid.replyReport(device, type, id, new byte[len]);
+            } catch (Exception ignored) { }
+        }
+
+        @Override public void onSetReport(BluetoothDevice device, byte type, byte id, byte[] data) {
+            if (hid == null) return;
+            try { hid.reportError(device, BluetoothHidDevice.ERROR_RSP_SUCCESS); } catch (Exception ignored) { }
+        }
+    };
+
+    /** Conecta a la TV guardada (si no hay, queda esperando que se elija una o que la TV se conecte). */
+    void connectSaved() {
+        if (hid == null || !registered || host != null || closing) return;
+        String addr = savedTv(this);
+        if (addr == null) { setState(SIN_TV); return; }
+        BluetoothDevice d;
+        try { d = adapter.getRemoteDevice(addr); } catch (Exception e) { setState(SIN_TV); return; }
+        setState(CONECTANDO);
+        try {
+            if (d.getBondState() == BluetoothDevice.BOND_NONE) {
+                pendingBond = d;
+                d.createBond(); // Android muestra el código de vinculación; al terminar se conecta (btReceiver)
+            } else {
+                hid.connect(d);
+            }
+        } catch (Exception ignored) { }
+        scheduleRetry();
+    }
+
+    /** Reintento con espera creciente: 4 s, 8 s, 12 s… hasta 30 s. */
+    private void scheduleRetry() {
+        main.removeCallbacks(retry);
+        if (closing) return;
+        if (host == null && savedTv(this) != null) setState(CONECTANDO);
+        long wait = Math.min(4000L * (attempts + 1), 30_000L);
+        main.postDelayed(retry, wait);
+    }
+
+    private final Runnable retry = new Runnable() {
+        @Override public void run() {
+            if (closing || host != null) return;
+            // sin pantalla y sin TV por un buen rato: no gastar batería
+            if (!uiVisible && SystemClock.elapsedRealtime() - Math.max(lostAt, hiddenAt) > APAGAR_SIN_TV_MS) { shutdown(); return; }
+            attempts++;
+            if (registered) connectSaved(); else scheduleRetry();
+        }
+    };
+
+    /** El usuario eligió una TV de la lista. */
+    void pick(BluetoothDevice d) {
+        if (d == null) return;
+        prefs(this).edit().putString("tv", d.getAddress()).putString("tvName", nameOf(d)).apply();
+        if (host != null && !host.equals(d) && hid != null) { try { hid.disconnect(host); } catch (Exception ignored) { } host = null; }
+        attempts = 0;
+        if (host == null) connectSaved();
+        notifyUi();
+    }
+
+    /** Olvidar la TV: se desconecta y no se vuelve a buscar. */
+    void forget() {
+        prefs(this).edit().remove("tv").remove("tvName").apply();
+        main.removeCallbacks(retry);
+        if (host != null && hid != null) { try { hid.disconnect(host); } catch (Exception ignored) { } }
+        host = null;
+        setState(registered ? SIN_TV : state);
+    }
+
+    private void releaseHid() {
+        main.removeCallbacks(retry);
+        BluetoothHidDevice h = hid;
+        hid = null;
+        if (h != null) {
+            try { if (host != null) h.disconnect(host); } catch (Exception ignored) { }
+            try { h.unregisterApp(); } catch (Exception ignored) { }
+            try { if (adapter != null) adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, h); } catch (Exception ignored) { }
+        }
+        host = null;
+        registered = false;
+    }
+
+    private final BroadcastReceiver btReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            String a = i.getAction();
+            if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(a)) {
+                int st = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
+                if (st == BluetoothAdapter.STATE_ON) { if (hid == null && !closing) init(); }
+                else if (st == BluetoothAdapter.STATE_TURNING_OFF || st == BluetoothAdapter.STATE_OFF) {
+                    releaseHid();
+                    if (!closing) setState(BT_APAGADO);
+                }
+            } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(a)) {
+                BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                int st = i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1);
+                if (d != null && d.equals(pendingBond) && st == BluetoothDevice.BOND_BONDED) {
+                    pendingBond = null;
+                    if (hid != null && host == null) { try { hid.connect(d); } catch (Exception ignored) { } }
+                }
+            }
+        }
+    };
+
+    // ---------------------------------------------------------------- enviar a la TV
+    private void send(int id, byte[] data) {
+        hidH.post(() -> {
+            BluetoothHidDevice h = hid;
+            BluetoothDevice d = host;
+            if (h == null || d == null) return;
+            try { h.sendReport(d, id, data); } catch (Exception ignored) { }
+        });
+    }
+
+    private void pause(int ms) { hidH.post(() -> SystemClock.sleep(ms)); }
+
+    /** Tecla del teclado apretada (down) o soltada. */
+    void key(int code, boolean down) { keyMod(0, code, down); }
+
+    void keyMod(int mod, int code, boolean down) {
+        send(Keys.ID_TECLADO, down ? new byte[]{(byte) mod, 0, (byte) code, 0, 0, 0, 0, 0} : new byte[8]);
+    }
+
+    /** Tecla del control multimedia apretada o soltada. */
+    void media(int usage, boolean down) {
+        send(Keys.ID_MEDIA, down ? new byte[]{(byte) (usage & 0xFF), (byte) ((usage >> 8) & 0xFF)} : new byte[2]);
+    }
+
+    /** Toque rápido de una tecla. */
+    void tap(int mod, int code) {
+        keyMod(mod, code, true);
+        pause(18);
+        keyMod(0, 0, false);
+        pause(12);
+    }
+
+    void mediaTap(int usage) {
+        media(usage, true);
+        pause(40);
+        media(0, false);
+        pause(12);
+    }
+
+    /** Escribe texto letra por letra (las letras sin tecla se saltan). */
+    void type(CharSequence s) {
+        for (int i = 0; i < s.length(); i++) {
+            int[] k = Keys.forChar(s.charAt(i));
+            if (k != null) tap(k[0], k[1]);
+        }
+    }
+
+    /** Mouse: botones (1 izq, 2 der), movimiento y rueda, cada uno de -127 a 127. */
+    void mouse(int buttons, int dx, int dy, int wheel) {
+        send(Keys.ID_MOUSE, new byte[]{(byte) buttons, (byte) clamp(dx), (byte) clamp(dy), (byte) clamp(wheel)});
+    }
+
+    /** Clic: aprieta y suelta un botón (los mantenidos siguen apretados). */
+    void click(int held, int button) {
+        mouse(held | button, 0, 0, 0);
+        pause(35);
+        mouse(held, 0, 0, 0);
+        pause(10);
+    }
+
+    private static int clamp(int v) { return Math.max(-127, Math.min(127, v)); }
+
+    // ---------------------------------------------------------------- avisos
+    private void setState(int s) {
+        state = s;
+        notifyUi();
+        updateNotification();
+    }
+
+    private void notifyUi() {
+        main.post(() -> { Listener l = listener; if (l != null) l.onState(); });
+    }
+
+    static String nameOf(BluetoothDevice d) {
+        if (d == null) return "la TV";
+        String n = null;
+        try { n = d.getName(); } catch (Exception ignored) { }
+        return n != null && !n.isEmpty() ? n : d.getAddress();
+    }
+
+    private Notification buildNotification() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (Build.VERSION.SDK_INT >= 26 && nm != null && nm.getNotificationChannel(CANAL) == null) {
+            NotificationChannel ch = new NotificationChannel(CANAL, "Conexión con la TV", NotificationManager.IMPORTANCE_LOW);
+            ch.setShowBadge(false);
+            nm.createNotificationChannel(ch);
+        }
+        PendingIntent open = PendingIntent.getActivity(this, 0,
+                new Intent(this, RemoteActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        PendingIntent stop = PendingIntent.getService(this, 1,
+                new Intent(this, HidService.class).setAction(ACTION_STOP),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CANAL) : new Notification.Builder(this);
+        return b.setSmallIcon(R.drawable.ic_noti)
+                .setContentTitle("MotoMoto")
+                .setContentText(stateText())
+                .setContentIntent(open)
+                .setOngoing(true)
+                .setShowWhen(false)
+                .addAction(new Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_noti), "Desconectar", stop).build())
+                .build();
+    }
+
+    private void goForeground() {
+        Notification n = buildNotification();
+        try {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTI, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            else startForeground(NOTI, n);
+        } catch (Exception e) {
+            // sin permiso Bluetooth Android no deja el servicio en primer plano
+            stopSelf();
+        }
+    }
+
+    private void updateNotification() {
+        if (closing) return;
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) { try { nm.notify(NOTI, buildNotification()); } catch (Exception ignored) { } }
+    }
+}

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ícono: un control remoto con su cruz y una onda de señal -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- cuerpo del control -->
+    <path
+        android:fillColor="#14161C"
+        android:pathData="M44,34 h20 a7,7 0 0 1 7,7 v32 a7,7 0 0 1 -7,7 h-20 a7,7 0 0 1 -7,-7 v-32 a7,7 0 0 1 7,-7 z" />
+    <!-- botón central -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,44 m-7,0 a7,7 0 1 0 14,0 a7,7 0 1 0 -14,0" />
+    <!-- botones chicos -->
+    <path
+        android:fillColor="#FF6B4A"
+        android:pathData="M47,59 h5 v5 h-5 z M56,59 h5 v5 h-5 z M47,67 h5 v5 h-5 z M56,67 h5 v5 h-5 z" />
+    <!-- señal -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M46,28 q8,-6 16,0 M41,23 q13,-10 26,0" />
+</vector>
