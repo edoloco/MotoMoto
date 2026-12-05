@@ -61,7 +61,7 @@ final class BleHid {
     private final BluetoothAdapter adapter;
     private BluetoothGattServer server;
     private BluetoothLeAdvertiser advertiser;
-    private boolean advertising, started;
+    private boolean advertising, started, servicesReady;
 
     private final ArrayDeque<BluetoothGattService> pendingServices = new ArrayDeque<>();
     private final Map<Integer, BluetoothGattCharacteristic> reports = new HashMap<>();
@@ -102,6 +102,7 @@ final class BleHid {
 
     void stop() {
         started = false;
+        servicesReady = false;
         stopAdvertising();
         main.removeCallbacksAndMessages(null);
         queue.clear();
@@ -117,6 +118,7 @@ final class BleHid {
     private void addNextService() {
         BluetoothGattService s = pendingServices.poll();
         if (s == null) {
+            servicesReady = true;
             HidService.log("BLE: servicios listos (HID, batería, información)");
             startAdvertising();
             return;
@@ -193,7 +195,8 @@ final class BleHid {
 
     // ---------------------------------------------------------------- anunciarse
     void startAdvertising() {
-        if (!started || advertising || server == null || adapter == null) return;
+        // primero los servicios: si la TV se conecta antes, no encuentra el control
+        if (!started || !servicesReady || advertising || server == null || adapter == null) return;
         advertiser = adapter.getBluetoothLeAdvertiser();
         if (advertiser == null) { ev.onAdvertising(false, "el Bluetooth no deja anunciarse"); return; }
         AdvertiseSettings set = new AdvertiseSettings.Builder()
@@ -202,12 +205,13 @@ final class BleHid {
                 .setConnectable(true)
                 .setTimeout(0)
                 .build();
+        // UUID HID + nombre en el anuncio principal (así lo ven también los que no piden respuesta de búsqueda)
         AdvertiseData data = new AdvertiseData.Builder()
                 .addServiceUuid(new ParcelUuid(S_HID))
                 .setIncludeTxPowerLevel(false)
-                .setIncludeDeviceName(false)
+                .setIncludeDeviceName(true)
                 .build();
-        AdvertiseData scan = new AdvertiseData.Builder().setIncludeDeviceName(true).build();
+        AdvertiseData scan = new AdvertiseData.Builder().addServiceUuid(new ParcelUuid(S_BATERIA)).build();
         try {
             advertiser.startAdvertising(set, data, scan, advCallback);
         } catch (Exception e) {
